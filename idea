@@ -1,0 +1,22 @@
+Each MD file will contain header
+import any header things from parent __index.md files
+
+author
+git repo
+git revision/tag/branch (Latest by default)
+
+
+
+Make blog posts for this
+
+Make blog post for FS development
+
+Make blog post for Algebra lib
+
+compile and cache blog posts 
+	if running on production mode, then only rebuild posts on startup based on modified times
+	if running dev mode, set cache expiry low and rebuild post on any request. 
+	Use HTTP header ETAG 
+	Make sure that the modification of some md file is dependent on any child md files (parents or ![[]]).
+	Wikilinks support? (Would make it easy to edit with obsidian)
+	Support for interactive JS bits, given div and helper methods
