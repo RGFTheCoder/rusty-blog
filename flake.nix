@@ -1,159 +1,151 @@
 {
-  description = "A Rust project";
+  description = "Build a cargo project";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
-    naersk = {
-      url = "github:nix-community/naersk";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
+    crane.url = "github:ipetkov/crane";
 
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
+    flake-utils.url = "github:numtide/flake-utils";
 
-    flake-utils = {
-      url = "github:numtide/flake-utils";
+    advisory-db = {
+      url = "github:rustsec/advisory-db";
+      flake = false;
     };
   };
 
-  outputs = {
-    flake-utils,
-    naersk,
-    nixpkgs,
-    rust-overlay,
-    ...
-  }:
+  outputs =
+    {
+      self,
+      nixpkgs,
+      crane,
+      flake-utils,
+      advisory-db,
+      ...
+    }:
     flake-utils.lib.eachDefaultSystem (
-      system: let
-        # Configuration
-        guiMode = false; # Set to true for GUI applications (Tauri, egui, etc.)
+      system:
+      let
+        pkgs = nixpkgs.legacyPackages.${system};
 
-        # Extract package name and description from Cargo.toml, or use defaults
-        cargoToml = fromTOML (
-          if builtins.pathExists ./Cargo.toml
-          then builtins.readFile ./Cargo.toml
-          else ""
-        );
-        name = cargoToml.package.name or "app";
-        description = cargoToml.package.description or "My Rust application";
+        inherit (pkgs) lib;
 
-        overlays = [
-          rust-overlay.overlays.default
-          naersk.overlays.default
-        ];
-        pkgs = import nixpkgs {
-          inherit system overlays;
-        };
+        craneLib = crane.mkLib pkgs;
+        src = craneLib.cleanCargoSource ./.;
 
-        # Rust toolchain configuration
-        rust = pkgs.rust-bin.stable.latest.default;
-        rust-dev = rust.override {
-          extensions = [
-            "clippy"
-            "rust-src"
-            "rustfmt"
+        # Common arguments can be set here to avoid repeating them later
+        commonArgs = {
+          inherit src;
+          strictDeps = true;
+
+          buildInputs = [
+            # Add additional build inputs here
+          ]
+          ++ lib.optionals pkgs.stdenv.isDarwin [
+            # Additional darwin specific inputs can be set here
+            pkgs.libiconv
           ];
+
+          # Additional environment variables can be set directly
+          # MY_CUSTOM_VAR = "some value";
         };
 
-        # Naersk with optional nightly cargo for faster builds
-        naersk-lib = pkgs.naersk.override {
-          cargo = pkgs.rust-bin.nightly.latest.cargo;
-          rustc = rust;
+        # Build *just* the cargo dependencies, so we can reuse
+        # all of that work (e.g. via cachix) when running in CI
+        cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+
+        # Build the actual crate itself, reusing the dependency
+        # artifacts from above.
+        my-crate = craneLib.buildPackage (
+          commonArgs
+          // {
+            inherit cargoArtifacts;
+          }
+        );
+      in
+      {
+        checks = {
+          # Build the crate as part of `nix flake check` for convenience
+          inherit my-crate;
+
+          # Run clippy (and deny all warnings) on the crate source,
+          # again, reusing the dependency artifacts from above.
+          #
+          # Note that this is done as a separate derivation so that
+          # we can block the CI if there are issues here, but not
+          # prevent downstream consumers from building our crate by itself.
+          my-crate-clippy = craneLib.cargoClippy (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+            }
+          );
+
+          my-crate-doc = craneLib.cargoDoc (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              # This can be commented out or tweaked as necessary, e.g. set to
+              # `--deny rustdoc::broken-intra-doc-links` to only enforce that lint
+              env.RUSTDOCFLAGS = "--deny warnings";
+            }
+          );
+
+          # Check formatting
+          my-crate-fmt = craneLib.cargoFmt {
+            inherit src;
+          };
+
+          my-crate-toml-fmt = craneLib.taploFmt {
+            src = pkgs.lib.sources.sourceFilesBySuffices src [ ".toml" ];
+            # taplo arguments can be further customized below as needed
+            # taploExtraArgs = "--config ./taplo.toml";
+          };
+
+          # Audit dependencies
+          my-crate-audit = craneLib.cargoAudit {
+            inherit src advisory-db;
+          };
+
+          # Audit licenses
+          my-crate-deny = craneLib.cargoDeny {
+            inherit src;
+          };
+
+          # Run tests with cargo-nextest
+          # Consider setting `doCheck = false` on `my-crate` if you do not want
+          # the tests to run twice
+          my-crate-nextest = craneLib.cargoNextest (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              partitions = 1;
+              partitionType = "count";
+              cargoNextestPartitionsExtraArgs = "--no-tests=pass";
+            }
+          );
         };
 
-        # GUI dependencies (enabled when guiMode = true)
-        guiDeps =
-          if guiMode
-          then
-            with pkgs; [
-              libGL
-              xorg.libX11
-              xorg.libXi
-              libxkbcommon
-              wayland
-              pkg-config
-              udev
-              alsa-lib-with-plugins
-            ]
-          else [];
-
-        # Build the package
-        pkg = naersk-lib.buildPackage {
-          pname = name;
-          root = ./.;
+        packages = {
+          default = my-crate;
         };
-      in rec {
-        # `nix build`
-        packages.${name} = pkg;
-        packages.default = packages.${name};
 
-        # `nix run` or `nix run .#app`
-        apps.${name} =
-          (flake-utils.lib.mkApp {
-            drv = packages.${name};
-          })
-          // {
-            meta = {
-              inherit description;
-            };
-          };
-        apps.default = apps.${name};
+        apps.default = flake-utils.lib.mkApp {
+          drv = my-crate;
+        };
 
-        # `nix run .#watch` - Development watcher using bacon
-        apps.watch =
-          (flake-utils.lib.mkApp {
-            drv = pkgs.writeShellApplication {
-              name = "watch";
-              runtimeInputs = [
-                pkgs.bacon
-                rust
-              ];
-              text = ''
-                bacon
-              '';
-            };
-          })
-          // {
-            meta = {
-              description = "Development watcher for `${name}` using bacon";
-            };
-          };
+        devShells.default = craneLib.devShell {
+          # Inherit inputs from checks.
+          checks = self.checks.${system};
 
-        # `nix run .#dev` - Quick run using cargo (faster iteration in dev shell)
-        apps.dev =
-          (flake-utils.lib.mkApp {
-            drv = pkgs.writeShellApplication {
-              name = "dev-run";
-              runtimeInputs = [rust];
-              text = ''
-                cargo run "$@"
-              '';
-            };
-          })
-          // {
-            meta = {
-              inherit description;
-            };
-          };
+          # Additional dev-shell environment variables can be set directly
+          # MY_CUSTOM_DEVELOPMENT_VAR = "something else";
 
-        # `nix develop` - Development shell
-        devShells.default = pkgs.mkShell {
-          buildInputs =
-            [
-              pkgs.bacon
-              pkgs.rust-analyzer
-            ]
-            ++ guiDeps;
-          nativeBuildInputs = [rust-dev];
-
-          # Set library path for GUI apps
-          LD_LIBRARY_PATH =
-            if guiMode
-            then pkgs.lib.makeLibraryPath guiDeps
-            else "";
+          # Extra inputs can be added here; cargo and rustc are provided by default.
+          packages = [
+            # pkgs.ripgrep
+          ];
         };
       }
     );
